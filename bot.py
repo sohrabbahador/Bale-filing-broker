@@ -77,27 +77,52 @@ def clean_value(value):
     return value.strip()
 
 
-def ocr_image(raw):
-    """Fast local Persian OCR: avoid upscaling and cap image size for Render's small CPU."""
-    with Image.open(BytesIO(raw)) as source:
-        im = ImageOps.exif_transpose(source).convert('L')
-
-    # Do not enlarge screenshots: upscaling adds pixels but slows Tesseract without
-    # adding real detail. Limit the longest edge to keep OCR responsive.
-    max_edge = 1450
-    longest = max(im.size)
-    if longest > max_edge:
-        scale = max_edge / longest
+def _prepare_ocr_image(im, scale=1.6):
+    im = ImageOps.exif_transpose(im).convert('L')
+    im = ImageOps.autocontrast(im, cutoff=1)
+    if scale != 1:
         im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))),
                        Image.Resampling.LANCZOS)
+    return im
 
-    im = ImageOps.autocontrast(im, cutoff=1)
-    # PSM 6 is substantially lighter on the small Render instance than sparse-layout PSM 11.
-    # One Tesseract process per image; keep its OpenMP thread count constrained.
+
+def ocr_image(raw):
+    """Read full screenshot, then its two content columns when useful."""
+    with Image.open(BytesIO(raw)) as source:
+        original = ImageOps.exif_transpose(source).convert('RGB')
+
     os.environ.setdefault('OMP_THREAD_LIMIT', '1')
-    return pytesseract.image_to_string(
-        im, lang='fas+eng', config='--oem 1 --psm 6 -c preserve_interword_spaces=1', timeout=35
-    )
+    outputs = []
+
+    # Keep the source resolution: the previous 1450px cap made small Persian
+    # labels unreadable. Only reduce unusually large camera images.
+    full = original.copy()
+    if max(full.size) > 2400:
+        ratio = 2400 / max(full.size)
+        full = full.resize((int(full.width * ratio), int(full.height * ratio)), Image.Resampling.LANCZOS)
+    full = _prepare_ocr_image(full, 1.0)
+    outputs.append(pytesseract.image_to_string(
+        full, lang='fas+eng', config='--oem 1 --psm 11 -c preserve_interword_spaces=1', timeout=18
+    ))
+
+    # Kashano exports/screenshots often place the summary and amenities in
+    # separate columns. OCR each half independently so tiny labels are larger.
+    if original.width >= 500:
+        mid = original.width // 2
+        margin = max(8, int(original.width * 0.012))
+        panels = [
+            original.crop((margin, 0, min(original.width, mid + margin), original.height)),
+            original.crop((max(0, mid - margin), 0, original.width - margin, original.height)),
+        ]
+        for panel in panels:
+            # Do not upscale beyond a sensible OCR size; crop dimensions are
+            # smaller than the full screenshot and retain the original detail.
+            panel = _prepare_ocr_image(panel, 1.35 if max(panel.size) < 1500 else 1.0)
+            outputs.append(pytesseract.image_to_string(
+                panel, lang='fas+eng', config='--oem 1 --psm 6 -c preserve_interword_spaces=1', timeout=15
+            ))
+
+    return '\n'.join(x for x in outputs if x)
 
 
 def download_photo(file_id):
@@ -162,6 +187,30 @@ def extract_fields(text):
             if canonical_key(next_line.split(':', 1)[0]) not in KEYS:
                 fields[key] = clean_value(next_line.split(':', 1)[-1])
 
+    # Numeric/value fallback for Kashano cards where the label is separated,
+    # omitted, or misread by OCR. These patterns are deliberately conservative.
+    joined = ' '.join(lines)
+    digits = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
+    numeric = joined.translate(digits)
+    if 'متراژ' not in fields:
+        m = re.search(r'(?<!\d)(\d{2,4})\s*متر', numeric)
+        if m: fields['متراژ'] = m.group(1)
+    if 'تعداد خواب' not in fields:
+        m = re.search(r'(?<!\d)(\d)\s*خوابه', numeric)
+        if m: fields['تعداد خواب'] = m.group(1)
+    if 'طبقه' not in fields:
+        m = re.search(r'طبقه\s*(\d{1,2})', numeric)
+        if m: fields['طبقه'] = m.group(1)
+    if 'سال ساخت' not in fields:
+        m = re.search(r'(?<!\d)(\d{1,2})\s*سال(?:ه)?', numeric)
+        if m: fields['سال ساخت'] = m.group(1)
+    if 'قیمت کل' not in fields:
+        m = re.search(r'(?<!\d)(\d+(?:[.,]\d+)?)\s*میلیارد\s*تومان', numeric)
+        if m: fields['قیمت کل'] = m.group(1) + ' میلیارد تومان'
+    # Amenities can be read as values without their labels on Kashano cards.
+    for amenity in ('آسانسور', 'پارکینگ', 'انباری', 'تراس'):
+        if amenity not in fields and amenity in joined:
+            fields[amenity] = 'دارد'
     return fields
 
 

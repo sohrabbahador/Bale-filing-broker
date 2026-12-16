@@ -2,216 +2,442 @@ import os, re, time, logging, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
-from PIL import Image, ImageOps, ImageEnhance, ImageFilter
+from PIL import Image, ImageOps, ImageEnhance
 import pytesseract
 
-TOKEN = os.getenv('BALE_BOT_TOKEN','').strip()
-ADMIN_ID = os.getenv('ADMIN_ID','').strip()
+TOKEN = os.getenv('BALE_BOT_TOKEN', '').strip()
+ADMIN_ID = os.getenv('ADMIN_ID', '').strip()
 PORT = int(os.getenv('PORT', '10000'))
 BASE = f'https://tapi.bale.ai/bot{TOKEN}'
 FILE_BASE = f'https://tapi.bale.ai/file/bot{TOKEN}'
-if not TOKEN: raise RuntimeError('BALE_BOT_TOKEN is required')
+if not TOKEN:
+    raise RuntimeError('BALE_BOT_TOKEN is required')
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 S = requests.Session()
-SESSIONS = defaultdict(lambda: {'kind':None,'images':[],'texts':[]})
+SESSIONS = defaultdict(lambda: {
+    'kind': None, 'images': 0, 'texts': [], 'fields': {},
+    'pending': 0, 'finish_requested': False, 'review_sent': False
+})
+SESSION_LOCK = threading.RLock()
+OCR_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='kashano-ocr')
 OFFSET = 0
 
-KEYS = ['منطقه','موقعیت','متراژ','تعداد خواب','طبقه','تعداد طبقه','تعداد واحد در هر طبقه','سال ساخت','آسانسور','پارکینگ','انباری','تراس','سند','وضعیت سکونت','قیمت کل','توضیحات','سرمایش','گرمایش','رهن کامل','قابلیت تبدیل']
-ALIASES = {'خواب':'تعداد خواب','قیمت':'قیمت کل','ودیعه':'رهن کامل','مبلغ رهن':'رهن کامل','سال بنا':'سال ساخت','واحد در هر طبقه':'تعداد واحد در هر طبقه'}
+# Labels accepted by the two existing Broker Amlak input bots.
+KEYS = [
+    'نوع ملک', 'منطقه', 'موقعیت', 'متراژ', 'تعداد خواب', 'طبقه',
+    'تعداد طبقه', 'تعداد واحد در هر طبقه', 'سال ساخت', 'آسانسور',
+    'پارکینگ', 'انباری', 'تراس', 'سند', 'وضعیت سکونت', 'قیمت کل',
+    'توضیحات', 'سرمایش', 'گرمایش', 'رهن کامل', 'قابلیت تبدیل'
+]
+ALIASES = {
+    'خواب': 'تعداد خواب', 'تعداد اتاق': 'تعداد خواب',
+    'قیمت': 'قیمت کل', 'قیمت فروش': 'قیمت کل',
+    'ودیعه': 'رهن کامل', 'مبلغ رهن': 'رهن کامل', 'رهن': 'رهن کامل',
+    'سال بنا': 'سال ساخت', 'واحد در هر طبقه': 'تعداد واحد در هر طبقه',
+    'نوع معامله': 'نوع ملک', 'نوع': 'نوع ملک'
+}
+# Longest labels first, so e.g. تعداد طبقه is not confused with تعداد خواب.
+LABELS = sorted(set(KEYS + list(ALIASES)), key=len, reverse=True)
 
 
 def api(method, payload=None, get=False):
-    url=f'{BASE}/{method}'
-    r=S.get(url,params=payload,timeout=35) if get else S.post(url,json=payload or {},timeout=35)
-    r.raise_for_status(); data=r.json()
-    if not data.get('ok'): raise RuntimeError(str(data)[:400])
+    url = f'{BASE}/{method}'
+    r = S.get(url, params=payload, timeout=35) if get else S.post(url, json=payload or {}, timeout=35)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get('ok'):
+        raise RuntimeError(str(data)[:400])
     return data.get('result')
 
-def send(chat,text,markup=None):
-    p={'chat_id':chat,'text':text}
-    if markup: p['reply_markup']=markup
-    api('sendMessage',p)
 
-def allowed(chat): return bool(ADMIN_ID) and str(chat)==ADMIN_ID
+def send(chat, text, markup=None):
+    p = {'chat_id': chat, 'text': text}
+    if markup:
+        p['reply_markup'] = markup
+    api('sendMessage', p)
 
-def fa_digits(s): return str(s).translate(str.maketrans('0123456789','۰۱۲۳۴۵۶۷۸۹'))
-def en_digits(s): return str(s).translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789'))
-def norm(s): return str(s).replace('ي','ی').replace('ك','ک').replace('\u200c',' ').strip()
+
+def allowed(chat):
+    return bool(ADMIN_ID) and str(chat) == ADMIN_ID
+
+
+def norm(s):
+    return (str(s).replace('ي', 'ی').replace('ك', 'ک')
+            .replace('\u200c', ' ').replace('：', ':').strip())
+
+
+def clean_value(value):
+    value = norm(value)
+    value = re.sub(r'^[\s:：|؛،,._—-]+|[\s|؛،,._—-]+$', '', value)
+    value = re.sub(r'\s+', ' ', value)
+    return value.strip()
+
 
 def ocr_image(raw):
-    im=Image.open(BytesIO(raw)).convert('L')
-    im=ImageOps.autocontrast(im)
-    if im.width < 1500:
-        ratio=1500/im.width; im=im.resize((1500,int(im.height*ratio)))
-    im=ImageEnhance.Contrast(im).enhance(1.35)
-    im=im.filter(ImageFilter.SHARPEN)
-    return pytesseract.image_to_string(im, lang='fas+eng', config='--psm 6')
+    """Lightweight OCR: avoid the old unconditional 1500px upscale and heavy sharpening."""
+    with Image.open(BytesIO(raw)) as source:
+        im = ImageOps.exif_transpose(source).convert('L')
+    im = ImageOps.autocontrast(im)
+
+    # Keep large screenshots close to their original size; only enlarge genuinely small images.
+    if im.width < 1050:
+        scale = min(1.45, 1050 / max(1, im.width))
+        im = im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.LANCZOS)
+    elif im.width > 1900:
+        scale = 1900 / im.width
+        im = im.resize((1900, int(im.height * scale)), Image.Resampling.LANCZOS)
+
+    im = ImageEnhance.Contrast(im).enhance(1.18)
+    # PSM 11 is more suitable for sparse, multi-column property screenshots than PSM 6.
+    return pytesseract.image_to_string(
+        im, lang='fas+eng', config='--oem 1 --psm 11', timeout=22
+    )
+
 
 def download_photo(file_id):
-    meta=api('getFile',{'file_id':file_id})
-    path=meta.get('file_path') or meta.get('filePath')
-    if not path: raise RuntimeError('Bale getFile did not return file_path')
-    r=S.get(f'{FILE_BASE}/{path}',timeout=45); r.raise_for_status()
+    meta = api('getFile', {'file_id': file_id})
+    path = meta.get('file_path') or meta.get('filePath')
+    if not path:
+        raise RuntimeError('Bale getFile did not return file_path')
+    r = S.get(f'{FILE_BASE}/{path}', timeout=45)
+    r.raise_for_status()
     return r.content
 
+
 def photo_id(msg):
-    photos=msg.get('photo') or []
-    if photos: return photos[-1].get('file_id')
-    doc=msg.get('document') or {}
-    if (doc.get('mime_type') or '').startswith('image/'): return doc.get('file_id')
+    photos = msg.get('photo') or []
+    if photos:
+        return photos[-1].get('file_id')
+    doc = msg.get('document') or {}
+    if (doc.get('mime_type') or '').startswith('image/'):
+        return doc.get('file_id')
     return None
 
+
+def canonical_key(raw_key):
+    key = clean_value(raw_key).rstrip(':').strip()
+    return ALIASES.get(key, key)
+
+
 def extract_fields(text):
-    fields={}
-    for line in norm(text).splitlines():
-        line=line.strip().replace('：',':')
-        m=re.match(r'^\s*([^:]{2,45})\s*:\s*(.*?)\s*$',line)
-        if not m: continue
-        k=ALIASES.get(m.group(1).strip(),m.group(1).strip())
-        v=m.group(2).strip(' |؛-—')
-        if k in KEYS and v: fields[k]=v
-    # lightweight fallback: capture labelled text even if OCR joins lines
-    for k in KEYS:
-        if k not in fields:
-            m=re.search(re.escape(k)+r'\s*[:：]?\s*([^\n|]{1,50})',norm(text))
-            if m:
-                v=m.group(1).strip(' :؛-—')
-                if v and v not in KEYS: fields[k]=v
+    """Conservative line parser. It never consumes the next label as the previous value."""
+    fields = {}
+    lines = [clean_value(x) for x in norm(text).splitlines()]
+    lines = [x for x in lines if x]
+
+    # First pass: explicit label:value lines.
+    for line in lines:
+        m = re.match(r'^\s*(.{2,45}?)\s*:\s*(.*?)\s*$', line)
+        if not m:
+            continue
+        key = canonical_key(m.group(1))
+        value = clean_value(m.group(2))
+        if key in KEYS and value:
+            fields[key] = value
+
+    # Second pass: OCR sometimes drops the colon. Only accept a known label at line start.
+    for line in lines:
+        if ':' in line:
+            continue
+        for label in LABELS:
+            if not line.startswith(label):
+                continue
+            key = canonical_key(label)
+            value = clean_value(line[len(label):])
+            if key in KEYS and value and key not in fields:
+                fields[key] = value
+            break
+
+    # Merge adjacent label/value lines only when the line is exactly a known label.
+    for i, line in enumerate(lines[:-1]):
+        key = canonical_key(line)
+        if key in KEYS and key not in fields:
+            next_line = lines[i + 1]
+            if canonical_key(next_line.split(':', 1)[0]) not in KEYS:
+                fields[key] = clean_value(next_line.split(':', 1)[-1])
+
     return fields
 
-def clean(v): return norm(v or '').replace('*','').strip()
-def val(f,k,default=''): return clean(f.get(k,default)) or default
 
-def build_sale(f):
-    # مطابق ورودی ربات فروش: نوع ملک در خط اول و فیلدهای کلیدی با نام ثابت
-    category=val(f,'نوع ملک','آپارتمان')
-    if not any(x in category for x in ['آپارتمان','ویلایی','کلنگی','زمین','تجاری','اداری']): category='آپارتمان'
-    lines=[f'فروش: {category}','وضعیت: موجود','کد: F-','منطقه: '+val(f,'منطقه','منطقه ۵ تهران'),'موقعیت: '+val(f,'موقعیت'),
-      'متراژ: '+val(f,'متراژ'),'تعداد خواب: '+val(f,'تعداد خواب'),'طبقه: '+val(f,'طبقه'),'تعداد طبقه: '+val(f,'تعداد طبقه'),
-      'تعداد واحد در هر طبقه: '+val(f,'تعداد واحد در هر طبقه'),'سال ساخت: '+val(f,'سال ساخت'),
-      'آسانسور: '+val(f,'آسانسور'),'پارکینگ: '+val(f,'پارکینگ'),'انباری: '+val(f,'انباری'),'تراس: '+val(f,'تراس'),
-      'سند: '+val(f,'سند','تک برگ'),'وضعیت سکونت: '+val(f,'وضعیت سکونت','خالی'),'قیمت کل: '+val(f,'قیمت کل'),'توضیحات: '+val(f,'توضیحات'),
-      '——— بخش خصوصی','زمان درج آگهی یا گفتگو؛','مالک:','تلفن مالک:','آدرس دقیق:','توضیحات:','نحوه بازدید:','کمیسیون:']
+def val(fields, key, default=''):
+    return clean_value(fields.get(key, default)) or default
+
+
+def build_sale(fields):
+    category = val(fields, 'نوع ملک', 'آپارتمان')
+    allowed_categories = ['آپارتمان', 'ویلایی', 'کلنگی', 'زمین', 'تجاری', 'اداری', 'پیش فروش']
+    if not any(x in category for x in allowed_categories):
+        category = 'آپارتمان'
+    lines = [
+        f'فروش: {category}', 'وضعیت: موجود', 'کد: F-',
+        'منطقه: ' + val(fields, 'منطقه'), 'موقعیت: ' + val(fields, 'موقعیت'),
+        'متراژ: ' + val(fields, 'متراژ'), 'تعداد خواب: ' + val(fields, 'تعداد خواب'),
+        'طبقه: ' + val(fields, 'طبقه'), 'تعداد طبقه: ' + val(fields, 'تعداد طبقه'),
+        'تعداد واحد در هر طبقه: ' + val(fields, 'تعداد واحد در هر طبقه'),
+        'سال ساخت: ' + val(fields, 'سال ساخت'), 'آسانسور: ' + val(fields, 'آسانسور'),
+        'پارکینگ: ' + val(fields, 'پارکینگ'), 'انباری: ' + val(fields, 'انباری'),
+        'تراس: ' + val(fields, 'تراس'), 'سند: ' + val(fields, 'سند'),
+        'وضعیت سکونت: ' + val(fields, 'وضعیت سکونت'),
+        'قیمت کل: ' + val(fields, 'قیمت کل'), 'توضیحات: ' + val(fields, 'توضیحات'),
+        '——— بخش خصوصی', 'زمان درج آگهی یا گفتگو؛', 'مالک:', 'تلفن مالک:',
+        'آدرس دقیق:', 'توضیحات:', 'نحوه بازدید:', 'کمیسیون:'
+    ]
     return '\n'.join(lines)
 
-def build_rent(f):
-    # مطابق ورودی عمومی ربات اجاره؛ بخش خصوصی عمداً در خروجی خالی می‌ماند.
-    lines=['وضعیت: موجود','کد: R-','منطقه: '+val(f,'منطقه','منطقه ۵ تهران'),'موقعیت: '+val(f,'موقعیت'),
-      'متراژ: '+val(f,'متراژ'),'تعداد خواب: '+val(f,'تعداد خواب'),'طبقه: '+val(f,'طبقه'),
-      'تعداد طبقه: '+val(f,'تعداد طبقه'),'تعداد واحد در هر طبقه: '+val(f,'تعداد واحد در هر طبقه'),
-      'آسانسور: '+val(f,'آسانسور'),'پارکینگ: '+val(f,'پارکینگ'),'انباری: '+val(f,'انباری'),'تراس: '+val(f,'تراس'),
-      'رهن کامل: '+val(f,'رهن کامل'),'قابلیت تبدیل: '+val(f,'قابلیت تبدیل'),'توضیحات: '+val(f,'توضیحات'),
-      'تلفن1: 09123692401','تلفن2: 09003692401']
+
+def build_rent(fields):
+    lines = [
+        'وضعیت: موجود', 'کد: R-', 'منطقه: ' + val(fields, 'منطقه'),
+        'موقعیت: ' + val(fields, 'موقعیت'), 'متراژ: ' + val(fields, 'متراژ'),
+        'تعداد خواب: ' + val(fields, 'تعداد خواب'), 'طبقه: ' + val(fields, 'طبقه'),
+        'تعداد طبقه: ' + val(fields, 'تعداد طبقه'),
+        'تعداد واحد در هر طبقه: ' + val(fields, 'تعداد واحد در هر طبقه'),
+        'آسانسور: ' + val(fields, 'آسانسور'), 'پارکینگ: ' + val(fields, 'پارکینگ'),
+        'انباری: ' + val(fields, 'انباری'), 'تراس: ' + val(fields, 'تراس'),
+        'رهن کامل: ' + val(fields, 'رهن کامل'),
+        'قابلیت تبدیل: ' + val(fields, 'قابلیت تبدیل'),
+        'توضیحات: ' + val(fields, 'توضیحات'),
+        'تلفن1: 09123692401', 'تلفن2: 09003692401'
+    ]
     return '\n'.join(lines)
 
-def review_text(f, raw):
-    order=['منطقه','موقعیت','متراژ','تعداد خواب','طبقه','تعداد طبقه','تعداد واحد در هر طبقه','سال ساخت','آسانسور','پارکینگ','انباری','تراس','سند','وضعیت سکونت','قیمت کل','رهن کامل','قابلیت تبدیل','توضیحات']
-    rows=[f'{k}: {f.get(k,"❗ تشخیص داده نشد")}' for k in order]
-    return 'متن تصاویر استخراج شد. موارد علامت‌دار را بررسی کن.\n\n'+'\n'.join(rows)+'\n\nبرای ساخت خروجی، نوع معامله را انتخاب کن.'
+
+def review_text(fields):
+    order = [
+        'نوع ملک', 'منطقه', 'موقعیت', 'متراژ', 'تعداد خواب', 'طبقه',
+        'تعداد طبقه', 'تعداد واحد در هر طبقه', 'سال ساخت', 'آسانسور',
+        'پارکینگ', 'انباری', 'تراس', 'سند', 'وضعیت سکونت', 'قیمت کل',
+        'رهن کامل', 'قابلیت تبدیل', 'توضیحات'
+    ]
+    rows = [f'{key}: {fields.get(key, "❗ تشخیص داده نشد")}' for key in order]
+    return ('خواندن تصاویر تمام شد. موارد علامت‌دار را بررسی کن.\n\n' +
+            '\n'.join(rows) + '\n\nبرای اصلاح، بنویس: متراژ: ۱۱۳\nسپس نوع خروجی را انتخاب کن.')
+
 
 def keyboard():
-    return {'inline_keyboard':[[{'text':'خروجی فروش','callback_data':'make:sale'},{'text':'خروجی رهن و اجاره','callback_data':'make:rent'}],[{'text':'لغو پرونده','callback_data':'cancel'}]]}
+    return {'inline_keyboard': [
+        [{'text': 'خروجی فروش', 'callback_data': 'make:sale'},
+         {'text': 'خروجی رهن و اجاره', 'callback_data': 'make:rent'}],
+        [{'text': 'لغو پرونده', 'callback_data': 'cancel'}]
+    ]}
+
+
+def send_review_if_ready(chat):
+    with SESSION_LOCK:
+        sess = SESSIONS[chat]
+        if not sess.get('finish_requested') or sess.get('pending', 0) > 0 or sess.get('review_sent'):
+            return
+        if not sess.get('images'):
+            return
+        sess['review_sent'] = True
+        fields = dict(sess.get('fields', {}))
+    send(chat, review_text(fields), keyboard())
+
+
+def process_ocr_job(chat, raw, image_number):
+    started = time.monotonic()
+    try:
+        text = ocr_image(raw)
+        fields = extract_fields(text)
+        with SESSION_LOCK:
+            sess = SESSIONS[chat]
+            sess['texts'].append(text)
+            # Later screenshots may contain clearer values; only replace with non-empty values.
+            for key, value in fields.items():
+                if value:
+                    sess['fields'][key] = value
+            sess['pending'] = max(0, sess.get('pending', 1) - 1)
+            remaining = sess['pending']
+        logging.info('OCR image %s completed in %.1fs; %s fields; %s pending',
+                     image_number, time.monotonic() - started, len(fields), remaining)
+        if remaining == 0:
+            send_review_if_ready(chat)
+    except Exception:
+        logging.exception('OCR failed for image %s', image_number)
+        with SESSION_LOCK:
+            SESSIONS[chat]['pending'] = max(0, SESSIONS[chat].get('pending', 1) - 1)
+        try:
+            send(chat, f'خواندن تصویر {image_number} ناموفق بود. لطفاً تصویر واضح‌تر را دوباره بفرست.')
+        except Exception:
+            logging.exception('failed to notify OCR error')
+        send_review_if_ready(chat)
+
+
+def reset_session(chat):
+    with SESSION_LOCK:
+        SESSIONS[chat] = {
+            'kind': None, 'images': 0, 'texts': [], 'fields': {},
+            'pending': 0, 'finish_requested': False, 'review_sent': False
+        }
+
 
 def handle_message(msg):
-    chat=str((msg.get('chat') or {}).get('id',''))
-    if not chat: return
-    text=norm(msg.get('text',''))
+    chat = str((msg.get('chat') or {}).get('id', ''))
+    if not chat:
+        return
+    text = norm(msg.get('text', ''))
     if text == '/id':
         send(chat, 'شناسه عددی این گفت‌وگو (ADMIN_ID): ' + chat)
         return
-    if not allowed(chat): return
-    sess=SESSIONS[chat]
-    if text in ['/start','شروع']:
-        SESSIONS[chat]={'kind':None,'images':[],'texts':[]}
-        send(chat,'سلام. نوع کار را انتخاب کن و سپس تمام اسکرین‌شات‌های یک ملک را بفرست.\n\nفروش یا رهن و اجاره؟',{'keyboard':[['فروش','رهن و اجاره'],['پایان تصاویر','لغو']], 'resize_keyboard':True})
+    if not allowed(chat):
         return
-    if text=='لغو':
-        SESSIONS[chat]={'kind':None,'images':[],'texts':[]}; send(chat,'پرونده لغو شد. برای شروع /start را بفرست.'); return
-    if text in ('فروش','رهن و اجاره'):
-        sess['kind']='sale' if text=='فروش' else 'rent'
-        send(chat,'نوع فایل ثبت شد. حالا تصاویر صفحات مشخصات کاشانو را یکی‌یکی بفرست. وقتی تمام شد «پایان تصاویر» را بزن.'); return
-    fid=photo_id(msg)
+
+    if text in ['/start', 'شروع']:
+        reset_session(chat)
+        send(chat, 'سلام. نوع کار را انتخاب کن و سپس تمام اسکرین‌شات‌های یک ملک را بفرست.\n\nفروش یا رهن و اجاره؟',
+             {'keyboard': [['فروش', 'رهن و اجاره'], ['پایان تصاویر', 'لغو']], 'resize_keyboard': True})
+        return
+    if text in ('لغو',):
+        reset_session(chat)
+        send(chat, 'پرونده لغو شد. برای شروع /start را بفرست.')
+        return
+    if text in ('فروش', 'رهن و اجاره'):
+        with SESSION_LOCK:
+            SESSIONS[chat]['kind'] = 'sale' if text == 'فروش' else 'rent'
+        send(chat, 'نوع فایل ثبت شد. تصاویر صفحات مشخصات کاشانو را یکی‌یکی بفرست. خواندن هر تصویر هم‌زمان با دریافت آن شروع می‌شود؛ در پایان «پایان تصاویر» را بزن.')
+        return
+
+    fid = photo_id(msg)
     if fid:
         try:
-            raw=download_photo(fid); sess['images'].append(raw)
-            send(chat,f'تصویر {len(sess["images"])} دریافت شد. اگر تصاویر دیگری داری بفرست؛ در پایان «پایان تصاویر» را بزن.')
-        except Exception as e:
-            logging.exception('photo download failed'); send(chat,'دریافت تصویر از بله ناموفق بود. دوباره ارسال کن.')
+            raw = download_photo(fid)
+            with SESSION_LOCK:
+                sess = SESSIONS[chat]
+                sess['images'] += 1
+                sess['pending'] += 1
+                sess['finish_requested'] = False
+                sess['review_sent'] = False
+                image_number = sess['images']
+            OCR_POOL.submit(process_ocr_job, chat, raw, image_number)
+            send(chat, f'تصویر {image_number} دریافت شد؛ خواندن آن در پس‌زمینه شروع شد. تصویر بعدی را بفرست.')
+        except Exception:
+            logging.exception('photo download failed')
+            send(chat, 'دریافت تصویر از بله ناموفق بود. دوباره ارسال کن.')
         return
-    if text=='پایان تصاویر':
-        if not sess['images']:
-            send(chat,'هنوز تصویری دریافت نکرده‌ام. ابتدا تصاویر را بفرست.'); return
-        if not sess['kind']:
-            send(chat,'اول نوع فایل را انتخاب کن: فروش یا رهن و اجاره.'); return
-        send(chat,'تصاویر دریافت شدند؛ در حال خواندن متن فارسی...')
-        chunks=[]
-        for raw in sess['images']:
-            try: chunks.append(ocr_image(raw))
-            except Exception: logging.exception('OCR failed')
-        rawtext='\n'.join(chunks); sess['texts']=chunks; sess['fields']=extract_fields(rawtext)
-        send(chat,review_text(sess['fields'],rawtext),keyboard())
+
+    if text == 'پایان تصاویر':
+        with SESSION_LOCK:
+            sess = SESSIONS[chat]
+            if not sess.get('images'):
+                send(chat, 'هنوز تصویری دریافت نکرده‌ام. ابتدا تصاویر را بفرست.')
+                return
+            if not sess.get('kind'):
+                send(chat, 'اول نوع فایل را انتخاب کن: فروش یا رهن و اجاره.')
+                return
+            sess['finish_requested'] = True
+            pending = sess.get('pending', 0)
+        if pending:
+            send(chat, f'{pending} تصویر هنوز در حال خواندن است. به‌محض اتمام، نتیجه را خودکار می‌فرستم؛ لازم نیست دوباره چیزی بزنی.')
+        else:
+            send_review_if_ready(chat)
         return
-    if text and sess.get('fields') is not None:
-        # امکان اصلاح دستی با قالب «کلید: مقدار»
-        f=sess['fields']
-        for line in text.splitlines():
-            m=re.match(r'^\s*([^:：]+)\s*[:：]\s*(.*)$',line)
-            if m:
-                k=ALIASES.get(m.group(1).strip(),m.group(1).strip())
-                if k in KEYS: f[k]=m.group(2).strip()
-        send(chat,'اصلاحات دریافت شد. برای دریافت خروجی، دکمه فروش یا رهن و اجاره را بزن.',keyboard())
+
+    with SESSION_LOCK:
+        sess = SESSIONS[chat]
+        has_fields = bool(sess.get('fields'))
+    if text and has_fields:
+        changed = []
+        with SESSION_LOCK:
+            fields = SESSIONS[chat]['fields']
+            for line in text.splitlines():
+                m = re.match(r'^\s*([^:：]+)\s*[:：]\s*(.*)$', line)
+                if m:
+                    key = canonical_key(m.group(1))
+                    value = clean_value(m.group(2))
+                    if key in KEYS and value:
+                        fields[key] = value
+                        changed.append(key)
+        if changed:
+            send(chat, 'اصلاحات ثبت شد: ' + '، '.join(changed) + '\nبرای دریافت خروجی، دکمه فروش یا رهن و اجاره را بزن.', keyboard())
+        else:
+            send(chat, 'برای اصلاح، هر مورد را به شکل «متراژ: ۱۱۳» بفرست.')
         return
-    send(chat,'برای شروع /start را بفرست.')
+    send(chat, 'برای شروع /start را بفرست.')
+
 
 def handle_callback(q):
-    chat=str((q.get('message') or {}).get('chat',{}).get('id',''))
-    if not chat or not allowed(chat): return
-    data=q.get('data',''); sess=SESSIONS[chat]
-    try: api('answerCallbackQuery',{'callback_query_id':q.get('id')})
-    except Exception: pass
-    if data=='cancel':
-        SESSIONS[chat]={'kind':None,'images':[],'texts':[]}; send(chat,'پرونده لغو شد.'); return
-    if data.startswith('make:'):
-        kind=data.split(':',1)[1]
-        if not sess.get('fields'):
-            send(chat,'ابتدا تصاویر را ارسال و پردازش کن.'); return
-        output=build_sale(sess['fields']) if kind=='sale' else build_rent(sess['fields'])
-        missing=[k for k in (['متراژ','قیمت کل'] if kind=='sale' else ['متراژ','رهن کامل']) if not val(sess['fields'],k)]
-        if missing: send(chat,'هشدار: این فیلدها استخراج نشده‌اند: '+ '، '.join(missing)+'\nلطفاً قبل از کپی اصلاحشان کن.')
-        send(chat,'خروجی آماده کپی ('+('فروش' if kind=='sale' else 'رهن و اجاره')+'):\n\n'+output+'\n\nبرای کپی، متن پیام را نگه دار و Copy را انتخاب کن. تصاویر را جداگانه در ربات اصلی بارگذاری کن.')
+    chat = str((q.get('message') or {}).get('chat', {}).get('id', ''))
+    if not chat or not allowed(chat):
         return
+    data = q.get('data', '')
+    try:
+        api('answerCallbackQuery', {'callback_query_id': q.get('id')})
+    except Exception:
+        pass
+    if data == 'cancel':
+        reset_session(chat)
+        send(chat, 'پرونده لغو شد.')
+        return
+    if data.startswith('make:'):
+        kind = data.split(':', 1)[1]
+        with SESSION_LOCK:
+            sess = SESSIONS[chat]
+            fields = dict(sess.get('fields', {}))
+            pending = sess.get('pending', 0)
+        if pending:
+            send(chat, 'هنوز خواندن تصاویر تمام نشده؛ پس از دریافت نتیجه دوباره خروجی را انتخاب کن.')
+            return
+        if not fields:
+            send(chat, 'ابتدا تصاویر را ارسال و پردازش کن.')
+            return
+        output = build_sale(fields) if kind == 'sale' else build_rent(fields)
+        missing = [key for key in (['متراژ', 'قیمت کل'] if kind == 'sale' else ['متراژ', 'رهن کامل']) if not val(fields, key)]
+        if missing:
+            send(chat, 'هشدار: این فیلدها استخراج نشده‌اند: ' + '، '.join(missing) + '\nلطفاً قبل از کپی اصلاحشان کن.')
+        send(chat, 'خروجی آماده کپی (' + ('فروش' if kind == 'sale' else 'رهن و اجاره') + '):\n\n' + output + '\n\nبرای کپی، متن پیام را نگه دار و Copy را انتخاب کن. تصاویر را جداگانه در ربات اصلی بارگذاری کن.')
+
 
 class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _respond(self):
         if self.path not in ('/', '/health'):
-            self.send_response(404); self.end_headers(); return
-        body=b'BROKER AMLAK Kashano bot is running'
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = b'BROKER AMLAK Kashano bot is running'
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._respond()
+
+    def do_HEAD(self):
+        self._respond()
+
     def log_message(self, fmt, *args):
         logging.info('health: ' + fmt, *args)
 
+
 def start_health_server():
-    server=ThreadingHTTPServer(('0.0.0.0', PORT), HealthHandler)
+    server = ThreadingHTTPServer(('0.0.0.0', PORT), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     logging.info('Health server listening on 0.0.0.0:%s', PORT)
+
 
 def main():
     global OFFSET
     start_health_server()
-    logging.info('Kashano intake bot started')
+    logging.info('Kashano intake bot started; OCR starts as each image arrives')
     while True:
         try:
-            updates=api('getUpdates',{'offset':OFFSET,'timeout':25},get=True) or []
-            for u in updates:
-                OFFSET=max(OFFSET,int(u.get('update_id',0))+1)
-                if u.get('message'): handle_message(u['message'])
-                elif u.get('callback_query'): handle_callback(u['callback_query'])
+            updates = api('getUpdates', {'offset': OFFSET, 'timeout': 25}, get=True) or []
+            for update in updates:
+                OFFSET = max(OFFSET, int(update.get('update_id', 0)) + 1)
+                if update.get('message'):
+                    handle_message(update['message'])
+                elif update.get('callback_query'):
+                    handle_callback(update['callback_query'])
         except Exception:
-            logging.exception('polling error'); time.sleep(4)
+            logging.exception('polling error')
+            time.sleep(4)
 
-if __name__=='__main__': main()
+
+if __name__ == '__main__':
+    main()

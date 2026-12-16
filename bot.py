@@ -1,4 +1,5 @@
 import os, re, time, logging, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from collections import defaultdict
 import requests
@@ -7,6 +8,7 @@ import pytesseract
 
 TOKEN = os.getenv('BALE_BOT_TOKEN','').strip()
 ADMIN_ID = os.getenv('ADMIN_ID','').strip()
+PORT = int(os.getenv('PORT', '10000'))
 BASE = f'https://tapi.bale.ai/bot{TOKEN}'
 FILE_BASE = f'https://tapi.bale.ai/file/bot{TOKEN}'
 if not TOKEN: raise RuntimeError('BALE_BOT_TOKEN is required')
@@ -31,7 +33,7 @@ def send(chat,text,markup=None):
     if markup: p['reply_markup']=markup
     api('sendMessage',p)
 
-def allowed(chat): return not ADMIN_ID or str(chat)==ADMIN_ID
+def allowed(chat): return bool(ADMIN_ID) and str(chat)==ADMIN_ID
 
 def fa_digits(s): return str(s).translate(str.maketrans('0123456789','۰۱۲۳۴۵۶۷۸۹'))
 def en_digits(s): return str(s).translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789'))
@@ -113,8 +115,12 @@ def keyboard():
 
 def handle_message(msg):
     chat=str((msg.get('chat') or {}).get('id',''))
-    if not chat or not allowed(chat): return
+    if not chat: return
     text=norm(msg.get('text',''))
+    if text == '/id':
+        send(chat, 'شناسه عددی این گفت‌وگو (ADMIN_ID): ' + chat)
+        return
+    if not allowed(chat): return
     sess=SESSIONS[chat]
     if text in ['/start','شروع']:
         SESSIONS[chat]={'kind':None,'images':[],'texts':[]}
@@ -176,8 +182,27 @@ def handle_callback(q):
         send(chat,'خروجی آماده کپی ('+('فروش' if kind=='sale' else 'رهن و اجاره')+'):\n\n'+output+'\n\nبرای کپی، متن پیام را نگه دار و Copy را انتخاب کن. تصاویر را جداگانه در ربات اصلی بارگذاری کن.')
         return
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path not in ('/', '/health'):
+            self.send_response(404); self.end_headers(); return
+        body=b'BROKER AMLAK Kashano bot is running'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, fmt, *args):
+        logging.info('health: ' + fmt, *args)
+
+def start_health_server():
+    server=ThreadingHTTPServer(('0.0.0.0', PORT), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logging.info('Health server listening on 0.0.0.0:%s', PORT)
+
 def main():
     global OFFSET
+    start_health_server()
     logging.info('Kashano intake bot started')
     while True:
         try:

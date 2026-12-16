@@ -33,3 +33,8 @@ Start command is provided by Dockerfile. Do not put tokens in source code or Git
 - It intentionally does not transfer images, store owner private data, or publish anything.
 - The rent template follows the public input fields from the supplied rent bot. The sale template follows the sale parser's expected `فروش: نوع ملک` first line and standard field names.
 - Before production use, test with at least 10 real properties and compare each output with the current bot's parser.
+
+
+## Render Web Service (free tier)
+
+This build runs Bale long-polling and a small HTTP health endpoint together, so it can be deployed as a Docker Web Service. Set `BALE_BOT_TOKEN`, `ADMIN_ID`, and let Render provide `PORT` automatically. To obtain your numeric private chat ID for `ADMIN_ID`, message the bot `/id` once after its first deployment; the bot replies with that ID. Add it as `ADMIN_ID` in Render and redeploy. Until `ADMIN_ID` is set, the bot only answers `/id` with the sender’s own chat ID; all other commands are blocked. Set that ID in Render after the first deployment. The free instance may spin down after inactivity; during sleep the bot will not process new messages, and in-memory unfinished sessions are lost after a restart.

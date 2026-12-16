@@ -66,48 +66,61 @@ def allowed(chat):
 
 
 def norm(s):
-    return (str(s).replace('ي', 'ی').replace('ك', 'ک')
-            .replace('\u200c', ' ').replace('：', ':').strip())
+    s = str(s or '').replace('ي', 'ی').replace('ك', 'ک').replace('\u200c', ' ')
+    s = s.replace('：', ':').replace('٫', '.').replace('٬', ',')
+    return re.sub(r'[ \t]+', ' ', s).strip()
+
+
+DIGIT_TRANSLATION = str.maketrans(
+    '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'
+)
+
+
+def ascii_digits(s):
+    return norm(s).translate(DIGIT_TRANSLATION)
 
 
 def clean_value(value):
-    value = norm(value)
-    value = re.sub(r'^[\s:：|؛،,._—-]+|[\s|؛،,._—-]+$', '', value)
+    value = norm(value).replace('\u200e', '').replace('\u200f', '').replace('\u200b', '')
+    value = re.sub(r'^[\s:：|؛،,._—\-!❗]+|[\s|؛،,._—\-!❗]+$', '', value)
     value = re.sub(r'\s+', ' ', value)
     return value.strip()
 
 
-def _prepare_ocr_image(im, scale=1.6):
+def is_placeholder(value):
+    compact = re.sub(r'[\s\[\]{}()!❗:؛،,._—-]+', '', norm(value)).lower()
+    return (not compact or 'تشخیصدادهنشد' in compact or
+            'نامشخص' in compact or 'قابلتشخیصنیست' in compact)
+
+
+def _prepare_ocr_image(im, scale=1.0):
     im = ImageOps.exif_transpose(im).convert('L')
     im = ImageOps.autocontrast(im, cutoff=1)
     if scale != 1:
         im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))),
                        Image.Resampling.LANCZOS)
-    return im
+    return ImageEnhance.Sharpness(im).enhance(1.35)
 
 
 def ocr_image(raw):
-    """Read full screenshot, then its two content columns when useful."""
+    """OCR full screenshot and independent panels; keep each pass bounded."""
     with Image.open(BytesIO(raw)) as source:
         original = ImageOps.exif_transpose(source).convert('RGB')
 
     os.environ.setdefault('OMP_THREAD_LIMIT', '1')
     outputs = []
-
-    # Keep the source resolution: the previous 1450px cap made small Persian
-    # labels unreadable. Only reduce unusually large camera images.
     full = original.copy()
     if max(full.size) > 2400:
         ratio = 2400 / max(full.size)
         full = full.resize((int(full.width * ratio), int(full.height * ratio)), Image.Resampling.LANCZOS)
     full = _prepare_ocr_image(full, 1.0)
     outputs.append(pytesseract.image_to_string(
-        full, lang='fas+eng', config='--oem 1 --psm 11 -c preserve_interword_spaces=1', timeout=18
+        full, lang='fas+eng',
+        config='--oem 1 --psm 6 -c preserve_interword_spaces=1', timeout=20
     ))
 
-    # Kashano exports/screenshots often place the summary and amenities in
-    # separate columns. OCR each half independently so tiny labels are larger.
-    if original.width >= 500:
+    # Kashano detail cards may use two columns; read them independently.
+    if original.width >= 650:
         mid = original.width // 2
         margin = max(8, int(original.width * 0.012))
         panels = [
@@ -115,13 +128,11 @@ def ocr_image(raw):
             original.crop((max(0, mid - margin), 0, original.width - margin, original.height)),
         ]
         for panel in panels:
-            # Do not upscale beyond a sensible OCR size; crop dimensions are
-            # smaller than the full screenshot and retain the original detail.
-            panel = _prepare_ocr_image(panel, 1.35 if max(panel.size) < 1500 else 1.0)
+            panel = _prepare_ocr_image(panel, 1.45 if max(panel.size) < 1700 else 1.0)
             outputs.append(pytesseract.image_to_string(
-                panel, lang='fas+eng', config='--oem 1 --psm 6 -c preserve_interword_spaces=1', timeout=15
+                panel, lang='fas+eng',
+                config='--oem 1 --psm 6 -c preserve_interword_spaces=1', timeout=18
             ))
-
     return '\n'.join(x for x in outputs if x)
 
 
@@ -146,73 +157,160 @@ def photo_id(msg):
 
 
 def canonical_key(raw_key):
-    key = clean_value(raw_key).rstrip(':').strip()
+    key = clean_value(raw_key).strip(' :：')
+    key = re.sub(r'\s+', ' ', key)
     return ALIASES.get(key, key)
 
 
-def extract_fields(text):
-    """Conservative line parser. It never consumes the next label as the previous value."""
-    fields = {}
-    lines = [clean_value(x) for x in norm(text).splitlines()]
-    lines = [x for x in lines if x]
+# Explicit labels first; longest first prevents "طبقه" swallowing "تعداد طبقه".
+LABEL_ALIASES = dict(ALIASES)
+LABEL_ALIASES.update({key: key for key in KEYS})
+LABELS = sorted(LABEL_ALIASES, key=len, reverse=True)
 
-    # First pass: explicit label:value lines.
-    for line in lines:
-        m = re.match(r'^\s*(.{2,45}?)\s*:\s*(.*?)\s*$', line)
-        if not m:
-            continue
-        key = canonical_key(m.group(1))
-        value = clean_value(m.group(2))
-        if key in KEYS and value:
-            fields[key] = value
 
-    # Second pass: OCR sometimes drops the colon. Only accept a known label at line start.
-    for line in lines:
-        if ':' in line:
-            continue
-        for label in LABELS:
-            if not line.startswith(label):
-                continue
+def _line_key_value(line):
+    """Return (key, value) for common OCR layouts, including reversed RTL labels."""
+    line = clean_value(line)
+    if not line:
+        return None, ''
+    # Normal label: value
+    if ':' in line:
+        left, right = line.split(':', 1)
+        key = canonical_key(left)
+        if key in KEYS:
+            return key, clean_value(right)
+        # OCR occasionally reverses the two sides of a colon in RTL text.
+        key = canonical_key(right)
+        if key in KEYS:
+            return key, clean_value(left)
+    # Label followed by value, with a colon missed by OCR.
+    for label in LABELS:
+        if line.startswith(label):
             key = canonical_key(label)
             value = clean_value(line[len(label):])
-            if key in KEYS and value and key not in fields:
-                fields[key] = value
-            break
+            if key in KEYS and value:
+                return key, value
+    # Value followed by label, another common RTL OCR ordering.
+    for label in LABELS:
+        if label == 'خواب' and line.startswith('تعداد '):
+            continue
+        if line.endswith(label):
+            key = canonical_key(label)
+            value = clean_value(line[:-len(label)])
+            if key in KEYS and value:
+                return key, value
+    return None, ''
 
-    # Merge adjacent label/value lines only when the line is exactly a known label.
+
+def _amenity_value(value):
+    v = norm(value).lower()
+    if any(x in v for x in ('ندارد', 'ن دارد', 'بدون', 'فاقد', 'نداشته')):
+        return 'ندارد'
+    if any(x in v for x in ('دارد', '✓', '✔', 'بلی', 'بله', 'موجود')):
+        return 'دارد'
+    return clean_value(value)
+
+
+def extract_fields(text):
+    """Conservative Persian OCR parser; avoids assigning uncertain values to wrong labels."""
+    fields = {}
+    raw_lines = [clean_value(x) for x in norm(text).splitlines()]
+    lines = [x for x in raw_lines if x]
+
+    # Pass 1: explicit labels and values on the same line.
+    for line in lines:
+        key, value = _line_key_value(line)
+        if key and value and not is_placeholder(value) and key not in fields:
+            fields[key] = value
+
+    # Pass 2: label and value split over adjacent lines.
     for i, line in enumerate(lines[:-1]):
-        key = canonical_key(line)
-        if key in KEYS and key not in fields:
-            next_line = lines[i + 1]
-            if canonical_key(next_line.split(':', 1)[0]) not in KEYS:
-                fields[key] = clean_value(next_line.split(':', 1)[-1])
+        key = canonical_key(line.strip(' :：'))
+        if key not in KEYS or key in fields:
+            continue
+        nxt = lines[i + 1]
+        next_key, _ = _line_key_value(nxt)
+        if next_key:
+            continue
+        # Do not use another bare label as a value.
+        if canonical_key(nxt.strip(' :：')) in KEYS:
+            continue
+        if not is_placeholder(nxt):
+            fields[key] = clean_value(nxt)
 
-    # Numeric/value fallback for Kashano cards where the label is separated,
-    # omitted, or misread by OCR. These patterns are deliberately conservative.
     joined = ' '.join(lines)
-    digits = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
-    numeric = joined.translate(digits)
+    numeric = ascii_digits(joined)
+
+    # Property type: only infer from explicit Kashano category words.
+    if 'نوع ملک' not in fields:
+        for category in ('پیش فروش', 'آپارتمان', 'ویلایی', 'کلنگی', 'زمین', 'تجاری', 'اداری'):
+            if category in joined:
+                fields['نوع ملک'] = category
+                break
+
+    # Numeric facts with strong contextual anchors.
     if 'متراژ' not in fields:
-        m = re.search(r'(?<!\d)(\d{2,4})\s*متر', numeric)
-        if m: fields['متراژ'] = m.group(1)
+        m = re.search(r'(?<!\d)(\d{2,4})\s*(?:متر\s*(?:مربع)?|مترمربع)', numeric)
+        if m:
+            fields['متراژ'] = m.group(1)
     if 'تعداد خواب' not in fields:
-        m = re.search(r'(?<!\d)(\d)\s*خوابه', numeric)
-        if m: fields['تعداد خواب'] = m.group(1)
+        m = re.search(r'(?<!\d)(\d)\s*(?:خوابه|خواب)', numeric)
+        if m:
+            fields['تعداد خواب'] = m.group(1)
     if 'طبقه' not in fields:
-        m = re.search(r'طبقه\s*(\d{1,2})', numeric)
-        if m: fields['طبقه'] = m.group(1)
+        m = re.search(r'(?<!تعداد )طبقه\s*[:：]?\s*(\d{1,2})', numeric)
+        if m:
+            fields['طبقه'] = m.group(1)
+    if 'تعداد طبقه' not in fields:
+        m = re.search(r'(?:از|\/)\s*(\d{1,2})\s*(?:طبقه)?', numeric)
+        if m and re.search(r'طبقه\s*\d{1,2}\s*(?:از|\/)', numeric):
+            fields['تعداد طبقه'] = m.group(1)
     if 'سال ساخت' not in fields:
-        m = re.search(r'(?<!\d)(\d{1,2})\s*سال(?:ه)?', numeric)
-        if m: fields['سال ساخت'] = m.group(1)
+        m = re.search(r'(?<!\d)(\d{1,2})\s*سال(?:ه)?(?:\s*ساخت)?', numeric)
+        if m:
+            fields['سال ساخت'] = m.group(1)
     if 'قیمت کل' not in fields:
         m = re.search(r'(?<!\d)(\d+(?:[.,]\d+)?)\s*میلیارد\s*تومان', numeric)
-        if m: fields['قیمت کل'] = m.group(1) + ' میلیارد تومان'
-    # Amenities can be read as values without their labels on Kashano cards.
-    for amenity in ('آسانسور', 'پارکینگ', 'انباری', 'تراس'):
-        if amenity not in fields and amenity in joined:
-            fields[amenity] = 'دارد'
-    return fields
+        if m:
+            fields['قیمت کل'] = m.group(1).replace(',', '.') + ' میلیارد تومان'
 
+    # Clean common OCR artefacts from amenity values. Never infer "has" merely
+    # because a label appears elsewhere in the screenshot.
+    for amenity in ('آسانسور', 'پارکینگ', 'انباری', 'تراس'):
+        if amenity in fields:
+            value = fields[amenity]
+            # OCR may append a second amenity to the value (e.g. "بالکن ندارد").
+            if amenity == 'انباری' and 'بالکن' in value:
+                fields[amenity] = 'ندارد' if 'ندارد' in value else ''
+                if 'تراس' not in fields:
+                    fields['تراس'] = 'دارد'
+            else:
+                normalized_amenity = _amenity_value(value)
+                fields[amenity] = normalized_amenity if normalized_amenity in ('دارد', 'ندارد') else ''
+
+    # Reduce numeric fields to the exact values expected by the destination bots.
+    for key in ('متراژ', 'تعداد خواب', 'طبقه', 'تعداد طبقه',
+                'تعداد واحد در هر طبقه', 'سال ساخت'):
+        if key not in fields:
+            continue
+        value_ascii = ascii_digits(fields[key])
+        if key == 'طبقه':
+            floor_pair = re.search(r'(\d{1,2})\s*از\s*(\d{1,2})', value_ascii)
+            if floor_pair and 'تعداد طبقه' not in fields:
+                fields['تعداد طبقه'] = floor_pair.group(2)
+            m = re.search(r'(?<!\d)(\d{1,2})', value_ascii)
+        elif key == 'تعداد طبقه' and 'از' in value_ascii:
+            m = re.search(r'از\s*(\d{1,2})', value_ascii)
+        else:
+            m = re.search(r'(?<!\d)(\d{1,4})(?!\d)', value_ascii)
+        if m:
+            fields[key] = m.group(1)
+
+    # Normalize status/contract labels and remove obvious OCR punctuation.
+    for key in ('وضعیت سکونت', 'سند', 'قابلیت تبدیل'):
+        if key in fields:
+            fields[key] = clean_value(fields[key])
+    return {k: v for k, v in fields.items() if k in KEYS and clean_value(v) and not is_placeholder(v)}
 
 def val(fields, key, default=''):
     return clean_value(fields.get(key, default)) or default
@@ -299,8 +397,20 @@ def process_ocr_job(chat, raw, image_number):
             sess['texts'].append(text)
             # Later screenshots may contain clearer values; only replace with non-empty values.
             for key, value in fields.items():
-                if value:
+                if not value:
+                    continue
+                current = sess['fields'].get(key, '')
+                # Keep a previous clean value rather than replacing it with OCR noise
+                # from a later screenshot. Manual user corrections still overwrite it.
+                if not current or current in ('تشخیص داده نشد', 'نامشخص'):
                     sess['fields'][key] = value
+                elif key in ('متراژ', 'طبقه', 'تعداد خواب', 'تعداد طبقه',
+                             'تعداد واحد در هر طبقه', 'سال ساخت') and re.fullmatch(r'\d{1,4}', value):
+                    if not re.fullmatch(r'\d{1,4}', current):
+                        sess['fields'][key] = value
+                elif key in ('آسانسور', 'پارکینگ', 'انباری', 'تراس') and value in ('دارد', 'ندارد'):
+                    if current not in ('دارد', 'ندارد'):
+                        sess['fields'][key] = value
             sess['pending'] = max(0, sess.get('pending', 1) - 1)
             remaining = sess['pending']
         logging.info('OCR image %s completed in %.1fs; %s fields; %s pending',
@@ -429,6 +539,10 @@ def handle_callback(q):
             sess = SESSIONS[chat]
             fields = dict(sess.get('fields', {}))
             pending = sess.get('pending', 0)
+            selected_kind = sess.get('kind')
+        if selected_kind and kind != selected_kind:
+            send(chat, 'نوع خروجی با نوع فایلی که در ابتدای پرونده انتخاب کردی یکسان نیست. از دکمه درست استفاده کن.')
+            return
         if pending:
             send(chat, 'هنوز خواندن تصاویر تمام نشده؛ پس از دریافت نتیجه دوباره خروجی را انتخاب کن.')
             return

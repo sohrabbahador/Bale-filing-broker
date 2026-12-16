@@ -78,23 +78,25 @@ def clean_value(value):
 
 
 def ocr_image(raw):
-    """Lightweight OCR: avoid the old unconditional 1500px upscale and heavy sharpening."""
+    """Fast local Persian OCR: avoid upscaling and cap image size for Render's small CPU."""
     with Image.open(BytesIO(raw)) as source:
         im = ImageOps.exif_transpose(source).convert('L')
-    im = ImageOps.autocontrast(im)
 
-    # Keep large screenshots close to their original size; only enlarge genuinely small images.
-    if im.width < 1050:
-        scale = min(1.45, 1050 / max(1, im.width))
-        im = im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.LANCZOS)
-    elif im.width > 1900:
-        scale = 1900 / im.width
-        im = im.resize((1900, int(im.height * scale)), Image.Resampling.LANCZOS)
+    # Do not enlarge screenshots: upscaling adds pixels but slows Tesseract without
+    # adding real detail. Limit the longest edge to keep OCR responsive.
+    max_edge = 1450
+    longest = max(im.size)
+    if longest > max_edge:
+        scale = max_edge / longest
+        im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))),
+                       Image.Resampling.LANCZOS)
 
-    im = ImageEnhance.Contrast(im).enhance(1.18)
-    # PSM 11 is more suitable for sparse, multi-column property screenshots than PSM 6.
+    im = ImageOps.autocontrast(im, cutoff=1)
+    # PSM 6 is substantially lighter on the small Render instance than sparse-layout PSM 11.
+    # One Tesseract process per image; keep its OpenMP thread count constrained.
+    os.environ.setdefault('OMP_THREAD_LIMIT', '1')
     return pytesseract.image_to_string(
-        im, lang='fas+eng', config='--oem 1 --psm 11', timeout=22
+        im, lang='fas+eng', config='--oem 1 --psm 6 -c preserve_interword_spaces=1', timeout=35
     )
 
 

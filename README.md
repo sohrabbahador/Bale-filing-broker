@@ -7,7 +7,7 @@
 - Collect multiple screenshots per property
 - Start OCR in the background as soon as each image arrives (not after `پایان تصاویر`)
 - Process one image at a time to avoid overloading the free Render CPU
-- Local Persian OCR using Tesseract (`fas+eng`), with a lighter preprocessing path and multi-column-friendly page segmentation
+- Local Persian OCR using Tesseract (`fas+eng`), with no upscaling, capped image dimensions, and faster page segmentation
 - Review extracted fields and accept manual corrections as `کلید: مقدار`
 - Generate separate sale and rent/lease input templates
 - Does not publish listings or forward images to existing bots
@@ -30,7 +30,7 @@ Start command is provided by Dockerfile. Do not put tokens in source code or Git
 7. Upload the original/selected property photos separately in the existing broker bot.
 
 ## Important limitations of this MVP
-- OCR accuracy depends on screenshot quality and Tesseract Persian model; always review values. Speed is improved by starting OCR per image, but the free 0.1 CPU instance can still take time on large screenshots.
+- OCR accuracy depends on screenshot quality and Tesseract Persian model; always review values. Speed is improved by starting OCR per image, but the free instance can still take several seconds per screenshot; truly near-instant OCR may require more CPU or a cloud OCR service.
 - Session state is kept in RAM only. Restart clears the current unfinished case; image bytes are processed as they arrive and are not saved as a permanent archive.
 - It intentionally does not transfer images, store owner private data, or publish anything.
 - The rent template follows the public input fields from the supplied rent bot. The sale template follows the sale parser's expected `فروش: نوع ملک` first line and standard field names.
